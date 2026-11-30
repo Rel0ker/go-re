@@ -46,7 +46,7 @@ error_log("RELink DB_FILE path: " . DB_FILE);
 
 // Конфигурация администратора
 define('ADMIN_USERNAME', 'rel0ker');
-define('ADMIN_PASSWORD', 'change-me'); // смените перед деплоем
+define('ADMIN_PASSWORD', 'change-me'); // Измените на свой пароль
 
 // Настройки приложения
 $siteScheme = 'http';
@@ -66,6 +66,16 @@ define('ALLOW_PUBLIC_CREATE', true);
 define('SHORT_URL_LENGTH', 6);
 define('MIN_ALIAS_LENGTH', 3);
 define('MAX_ALIAS_LENGTH', 20);
+define('MEDIA_MAX_BYTES', 18 * 1024 * 1024);
+define('MEDIA_MAX_FILES', 20);
+define('MEDIA_TTL_DAYS', 365);
+define('MEDIA_ALLOWED_MIME', 'image/jpeg,image/png,image/gif,image/webp');
+// Публичные загрузки через api.php?mode=media всегда живут ровно столько.
+// Срок не принимается из запроса, чтобы открытый API нельзя было использовать
+// как вечное хранилище файлов.
+define('API_MEDIA_TTL_DAYS', 7);
+define('API_MEDIA_MAX_BYTES', 100 * 1024 * 1024);
+define('API_MEDIA_ALLOWED_MIME', 'image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,video/quicktime');
 
 // Создание базы данных при первом запуске
 function initDatabase() {
@@ -136,6 +146,9 @@ function initDatabase() {
         $db->exec($createLinksTable);
         $db->exec($createAdminsTable);
         migrateLinksMetaColumns($db);
+        initAnalyticsTables($db);
+        initOgUserPresetsTable($db);
+        initPublishTables($db);
         
         // Добавление администратора по умолчанию, если его нет
         $stmt = $db->prepare("SELECT COUNT(*) as count FROM admins WHERE username = ?");
@@ -150,6 +163,9 @@ function initDatabase() {
         $db->exec($createLinksTable);
         $db->exec($createAdminsTable);
         migrateLinksMetaColumns($db);
+        initAnalyticsTables($db);
+        initOgUserPresetsTable($db);
+        initPublishTables($db);
         
         // Добавление администратора по умолчанию, если его нет
         $stmt = $db->prepare("SELECT COUNT(*) as count FROM admins WHERE username = ?");
@@ -178,6 +194,16 @@ function migrateLinksMetaColumns($db) {
         'meta_image' => 'TEXT',
         'meta_site_name' => 'TEXT',
         'meta_fetched_at' => 'DATETIME',
+        'meta_og_style' => 'TEXT',
+        'meta_og_layout' => 'TEXT',
+        'meta_og_locked' => 'INTEGER DEFAULT 0',
+        'meta_og_use_photo' => 'INTEGER DEFAULT 1',
+        'meta_logo' => 'TEXT',
+        'kind' => "TEXT DEFAULT 'url'",
+        'page_title' => 'TEXT',
+        'page_author' => 'TEXT',
+        'page_content' => 'TEXT',
+        'edit_token' => 'TEXT',
     ];
 
     $existing = [];
@@ -202,6 +228,92 @@ function migrateLinksMetaColumns($db) {
             }
         }
     }
+}
+
+/**
+ * Таблицы аналитики переходов и кэш GeoIP
+ */
+function initAnalyticsTables($db) {
+    $createClicks = "
+        CREATE TABLE IF NOT EXISTS clicks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            link_id INTEGER NOT NULL,
+            short_code TEXT NOT NULL,
+            ip TEXT,
+            country TEXT,
+            country_code TEXT,
+            region TEXT,
+            city TEXT,
+            lat REAL,
+            lon REAL,
+            isp TEXT,
+            referer TEXT,
+            referer_host TEXT,
+            referer_source TEXT,
+            user_agent TEXT,
+            browser TEXT,
+            os TEXT,
+            device TEXT,
+            language TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ";
+
+    $createGeoCache = "
+        CREATE TABLE IF NOT EXISTS geoip_cache (
+            ip TEXT PRIMARY KEY,
+            country TEXT,
+            country_code TEXT,
+            region TEXT,
+            city TEXT,
+            lat REAL,
+            lon REAL,
+            isp TEXT,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ";
+
+    $db->exec($createClicks);
+    $db->exec($createGeoCache);
+    $db->exec("CREATE INDEX IF NOT EXISTS idx_clicks_link_id ON clicks(link_id)");
+    $db->exec("CREATE INDEX IF NOT EXISTS idx_clicks_created_at ON clicks(created_at)");
+    $db->exec("CREATE INDEX IF NOT EXISTS idx_clicks_short_code ON clicks(short_code)");
+    $db->exec("CREATE INDEX IF NOT EXISTS idx_clicks_country ON clicks(country_code)");
+}
+
+function initOgUserPresetsTable($db) {
+    $db->exec("
+        CREATE TABLE IF NOT EXISTS og_user_presets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_key TEXT NOT NULL,
+            name TEXT NOT NULL,
+            style TEXT NOT NULL,
+            layout TEXT NOT NULL,
+            use_photo INTEGER DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ");
+    $db->exec("CREATE INDEX IF NOT EXISTS idx_og_user_presets_owner ON og_user_presets(owner_key)");
+}
+
+function initPublishTables($db) {
+    $db->exec("
+        CREATE TABLE IF NOT EXISTS media_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            short_code TEXT NOT NULL,
+            photo_code TEXT NOT NULL,
+            ext TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            original_name TEXT,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            width INTEGER DEFAULT 0,
+            height INTEGER DEFAULT 0,
+            sort_order INTEGER DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (short_code, photo_code)
+        )
+    ");
+    $db->exec("CREATE INDEX IF NOT EXISTS idx_media_files_code ON media_files(short_code)");
 }
 
 // Инициализация базы данных

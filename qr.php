@@ -1,21 +1,17 @@
 <?php
-// Подключение обработчика ошибок (самое первое!)
 require_once 'error_handler.php';
-
 require_once 'config.php';
 require_once 'functions.php';
 
-// Получение короткого кода из URL
 $short_code = $_GET['code'] ?? '';
 
 if (empty($short_code)) {
     safeRedirect('index.php');
 }
 
-// Получение информации о ссылке
 try {
     $db = getDbConnection();
-    
+
     if ($db instanceof PDO) {
         $stmt = $db->prepare("SELECT * FROM links WHERE short_code = ?");
         $stmt->execute([$short_code]);
@@ -26,7 +22,7 @@ try {
         $result = $stmt->execute();
         $link = $result->fetchArray(SQLITE3_ASSOC);
     }
-    
+
     if (!$link) {
         safeRedirect('index.php');
     }
@@ -36,132 +32,68 @@ try {
 }
 
 $short_url = SITE_URL . '/' . $link['short_code'];
-$qr_url = generateQRCode($short_url);
+$siteBrand = defined('SITE_BRAND') ? SITE_BRAND : 'RELink';
 ?>
 <!DOCTYPE html>
 <html lang="ru">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>QR-код - RELink</title>
-    
-    <!-- Favicon -->
+    <title>QR-код - <?php echo htmlspecialchars($siteBrand); ?></title>
     <link rel="icon" type="image/svg+xml" href="favicon.svg">
-    <link rel="icon" type="image/png" href="favicon.png">
-    
-    <!-- Open Graph Meta Tags -->
-    <meta property="og:title" content="QR-код - RELink">
-    <meta property="og:description" content="QR-код для короткой ссылки RELink">
+    <meta property="og:title" content="QR-код - <?php echo htmlspecialchars($siteBrand); ?>">
+    <meta property="og:description" content="Настройка и скачивание QR-кода короткой ссылки">
     <meta property="og:type" content="website">
-    <meta property="og:url" content="<?php echo SITE_URL; ?>/qr.php?code=<?php echo htmlspecialchars($link['short_code']); ?>">
-    <meta property="og:image" content="<?php echo SITE_URL; ?>/og-image.jpg">
-    <meta property="og:site_name" content="RELink">
-    
-    <!-- Additional Meta Tags -->
-    <meta name="description" content="QR-код для короткой ссылки RELink">
     <meta name="robots" content="noindex, nofollow">
-    
     <script src="https://cdn.tailwindcss.com"></script>
 </head>
-<body class="bg-gray-900 text-white min-h-screen">
-    <div class="container mx-auto px-4 py-8">
-        <div class="max-w-md mx-auto bg-gray-800 rounded-lg p-8 shadow-xl text-center">
-            <!-- Header -->
-            <div class="flex items-center justify-center mb-6">
-                <svg class="w-8 h-8 text-blue-400 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1"></path>
-                </svg>
-                <h1 class="text-2xl font-bold text-blue-400">QR-код</h1>
-            </div>
+<body class="bg-gray-900 text-white min-h-screen antialiased">
+    <div class="container mx-auto px-4 py-8 max-w-3xl">
+        <div class="mb-6">
+            <a href="index.php" class="text-sm text-gray-400 hover:text-white">← На главную</a>
+            <h1 class="text-3xl font-semibold mt-3">QR-код ссылки</h1>
+            <p class="text-gray-400 mt-1 font-mono break-all"><?php echo htmlspecialchars($short_url); ?></p>
+        </div>
 
-            <!-- QR Code -->
-            <div class="mb-6">
-                <img src="<?php echo $qr_url; ?>" alt="QR-код для <?php echo htmlspecialchars($link['short_code']); ?>" class="mx-auto border-2 border-gray-600 rounded-lg" style="max-width: 300px;">
-            </div>
-
-            <!-- Link Info -->
-            <div class="mb-6 text-left">
-                <div class="mb-4">
-                    <label class="block text-sm font-medium text-gray-300 mb-1">Короткая ссылка:</label>
-                    <div class="bg-gray-700 p-3 rounded-lg">
-                        <a href="<?php echo $short_url; ?>" target="_blank" class="text-blue-400 hover:text-blue-300 font-mono break-all">
-                            <?php echo $short_url; ?>
-                        </a>
-                    </div>
+        <div class="bg-gray-800 border border-gray-700 rounded-2xl p-6 mb-6">
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-sm">
+                <div>
+                    <p class="text-gray-400 mb-1">Оригинал</p>
+                    <a href="<?php echo htmlspecialchars($link['original_url']); ?>" class="text-blue-400 break-all" target="_blank">
+                        <?php echo htmlspecialchars($link['original_url']); ?>
+                    </a>
                 </div>
-
-                <div class="mb-4">
-                    <label class="block text-sm font-medium text-gray-300 mb-1">Оригинальная ссылка:</label>
-                    <div class="bg-gray-700 p-3 rounded-lg">
-                        <a href="<?php echo htmlspecialchars($link['original_url']); ?>" target="_blank" class="text-blue-400 hover:text-blue-300 break-all">
-                            <?php echo htmlspecialchars($link['original_url']); ?>
-                        </a>
-                    </div>
+                <div>
+                    <p class="text-gray-400 mb-1">Переходы</p>
+                    <p class="text-green-400 font-semibold"><?php echo (int)$link['clicks']; ?></p>
                 </div>
-
-                <div class="mb-4">
-                    <label class="block text-sm font-medium text-gray-300 mb-1">Переходы:</label>
-                    <div class="bg-gray-700 p-3 rounded-lg">
-                        <span class="text-green-400 font-bold"><?php echo $link['clicks']; ?></span>
-                    </div>
+                <div>
+                    <p class="text-gray-400 mb-1">Срок</p>
+                    <p><?php echo $link['expires_at'] ? htmlspecialchars(date('d.m.Y H:i', strtotime($link['expires_at']))) : 'Без срока'; ?></p>
                 </div>
-
-                <?php if ($link['expires_at']): ?>
-                <div class="mb-4">
-                    <label class="block text-sm font-medium text-gray-300 mb-1">Истекает:</label>
-                    <div class="bg-gray-700 p-3 rounded-lg">
-                        <span class="text-yellow-400"><?php echo date('d.m.Y H:i', strtotime($link['expires_at'])); ?></span>
-                    </div>
-                </div>
-                <?php endif; ?>
-            </div>
-
-            <!-- Actions -->
-            <div class="flex space-x-4">
-                <a href="<?php echo $short_url; ?>" target="_blank" class="flex-1 bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-6 rounded-lg transition duration-200">
-                    Перейти по ссылке
-                </a>
-                <a href="index.php" class="flex-1 bg-gray-600 hover:bg-gray-700 text-white font-bold py-3 px-6 rounded-lg transition duration-200">
-                    На главную
-                </a>
-            </div>
-
-            <!-- Download QR -->
-            <div class="mt-6">
-                <button onclick="downloadQR()" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition duration-200">
-                    Скачать QR-код
-                </button>
             </div>
         </div>
+
+        <button
+            onclick="RELinkQR.open('<?php echo htmlspecialchars($link['short_code'], ENT_QUOTES); ?>', '<?php echo htmlspecialchars($short_url, ENT_QUOTES); ?>')"
+            class="w-full bg-blue-600 hover:bg-blue-700 text-white font-medium py-3.5 px-6 rounded-xl transition">
+            Открыть редактор QR
+        </button>
     </div>
 
+    <?php require_once __DIR__ . '/includes/qr-editor.php'; ?>
     <script>
-        function downloadQR() {
-            const params = new URLSearchParams({
-                mode: 'qr',
-                format: 'png',
-                size: '1000x1000',
-                margin: '4',
-                ecc: 'M',
-                color: '17-17-17',
-                bgcolor: '255-255-255',
-                data: '<?php echo htmlspecialchars($short_url, ENT_QUOTES); ?>'
-            });
-            const link = document.createElement('a');
-            link.href = 'api.php?' + params.toString();
-            link.download = 'qr-<?php echo htmlspecialchars($link['short_code'], ENT_QUOTES); ?>.png';
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-        }
+        document.addEventListener('DOMContentLoaded', function () {
+            RELinkQR.open(
+                <?php echo json_encode($link['short_code'], JSON_UNESCAPED_UNICODE); ?>,
+                <?php echo json_encode($short_url, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE); ?>
+            );
+        });
     </script>
-        </div>
-    </div>
 </body>
 </html>
 <?php
-// Вывод буфера, если он еще активен
 if (ob_get_level() > 0) {
     @ob_end_flush();
 }
-?> 
+?>

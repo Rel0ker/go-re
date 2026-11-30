@@ -1,6 +1,4 @@
-# RELink — сервис коротких ссылок
-
-Сайт: https://go-re.ru
+# RELink - Сервис коротких ссылок
 
 Современный сервис для создания коротких ссылок с темной темой и QR-кодами с закругленными углами.
 
@@ -36,7 +34,8 @@ php -S 0.0.0.0:9000 router.php
 
 ```
 relink/
-├── api.php            # Public API (QR + короткие ссылки)
+├── api.php            # Открытый API (QR, ссылки, медиа и посты)
+├── cleanup-expired-media.php # CLI-очистка временных API-файлов
 ├── index.php          # Главная страница и обработчик коротких ссылок
 ├── router.php         # Роутер для встроенного PHP сервера
 ├── admin.php          # Панель администратора
@@ -62,6 +61,39 @@ GET /api.php?mode=qr&format=svg&size=280x280&margin=8&ecc=M&color=17-17-17&bgcol
 GET|POST /api.php?mode=short&url=https://example.com&alias=my-link&expiry_days=30&alias_length=6&delay_seconds=0&include_qr=1
 ```
 
+### Временные картинки и видео
+
+Открытый `multipart/form-data` API — ключ не нужен. Передавай файлы в `files[]`.
+Поддерживаются jpeg, png, gif, webp, mp4, webm и mov; до 20 файлов, каждый до 100 МБ.
+Все такие файлы удаляются с диска через **7 дней**, срок нельзя изменить из запроса.
+
+```bash
+curl -F 'files[]=@clip.mp4' -F 'files[]=@picture.png' \
+  'https://go-re.ru/api.php?mode=media'
+```
+
+В ответе будут прямые публичные `url`, а также `expires_at`.
+
+### Пост
+
+Посты создаются так же, как из формы сайта, и хранятся стандартные **365 дней**.
+`title` обязателен; `content` — Markdown. К посту можно приложить картинки в `files[]`.
+
+```bash
+curl -F 'title=Заголовок' -F 'content=Текст **в Markdown**' \
+  -F 'files[]=@cover.jpg' 'https://go-re.ru/api.php?mode=post'
+```
+
+Ответ содержит публичную `url` и секретную `edit_url` для редактирования статьи.
+
+### Очистка временных файлов
+
+API удаляет истекшие файлы на следующем API-запросе. Чтобы это происходило даже при отсутствии посетителей, добавь ежедневное задание на сервере:
+
+```bash
+php /home/rel0ker/go-re/cleanup-expired-media.php
+```
+
 Документация параметров: `/api.php?mode=help`
 
 ## Особенности
@@ -69,7 +101,7 @@ GET|POST /api.php?mode=short&url=https://example.com&alias=my-link&expiry_days=3
 - ✅ Создание коротких ссылок
 - ✅ Пользовательские алиасы
 - ✅ Срок действия ссылок
-- ✅ Public API (QR + short links)
+- ✅ Открытый API: QR, короткие ссылки, временные картинки/видео и посты
 - ✅ QR-коды с кастомизацией (цвет, размер, ECC, формат)
 - ✅ Задержка перед переходом
 - ✅ Статистика переходов
