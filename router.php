@@ -17,7 +17,9 @@ $direct_php_files = [
     'admin.php',
     'api.php',
     'qr.php',
-    'delay.php'
+    'delay.php',
+    'stats.php',
+    'og.php'
 ];
 
 // Получаем имя файла из пути
@@ -26,6 +28,11 @@ $requested_file = ltrim($request_path, '/');
 // Если запрашивается корневая директория или index.php, передаем в index.php
 if ($request_path === '/' || $request_path === '/index.php' || empty($requested_file)) {
     require __DIR__ . '/index.php';
+    return true;
+}
+
+if (strpos((string)$request_path, '/api/') === 0) {
+    require __DIR__ . '/api.php';
     return true;
 }
 
@@ -38,12 +45,30 @@ if (in_array($requested_file, $direct_php_files) && file_exists(__DIR__ . '/' . 
 // Если запрашивается существующий статический файл (изображения, CSS, JS)
 if (file_exists($file_path) && is_file($file_path)) {
     $ext = strtolower(pathinfo($file_path, PATHINFO_EXTENSION));
-    $static_extensions = ['svg', 'png', 'jpg', 'jpeg', 'gif', 'ico', 'css', 'js', 'json', 'txt', 'xml', 'html'];
-    
-    // Проверяем, что это не PHP файл
-    if ($ext !== 'php' && in_array($ext, $static_extensions)) {
-        // Позволяем серверу обработать статический файл напрямую
-        return false;
+    $static_mimes = [
+        'svg' => 'image/svg+xml',
+        'png' => 'image/png',
+        'jpg' => 'image/jpeg',
+        'jpeg' => 'image/jpeg',
+        'gif' => 'image/gif',
+        'webp' => 'image/webp',
+        'ico' => 'image/x-icon',
+        'css' => 'text/css; charset=utf-8',
+        'js' => 'application/javascript; charset=utf-8',
+        'json' => 'application/json',
+        'txt' => 'text/plain; charset=utf-8',
+        'xml' => 'application/xml',
+        'woff' => 'font/woff',
+        'woff2' => 'font/woff2',
+        'ttf' => 'font/ttf',
+        'eot' => 'application/vnd.ms-fontobject',
+    ];
+
+    if ($ext !== 'php' && isset($static_mimes[$ext])) {
+        header('Content-Type: ' . $static_mimes[$ext]);
+        header('Cache-Control: public, max-age=604800');
+        readfile($file_path);
+        return true;
     }
 }
 

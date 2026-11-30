@@ -2,13 +2,34 @@
 // Подключение обработчика ошибок (самое первое!)
 require_once 'error_handler.php';
 
-// Запуск сессии ДО любого вывода (если нужна)
-if (session_status() === PHP_SESSION_NONE) {
+$earlyPath = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
+if ($earlyPath === '/og.php') {
+    require_once __DIR__ . '/og.php';
+    exit;
+}
+
+$earlyExt = strtolower(pathinfo($earlyPath, PATHINFO_EXTENSION));
+$skipSessionExt = ['svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'css', 'js', 'woff', 'woff2', 'ttf', 'eot', 'txt'];
+$isCdnFetch = ($_SERVER['HTTP_USER_AGENT'] ?? '') === 'RelinkCdn/1.0';
+$needsSession = !$isCdnFetch && !in_array($earlyExt, $skipSessionExt, true);
+
+// Запуск сессии ДО любого вывода (если нужна). Статику и оригиналы фото без cookie, чтобы CDN мог кэшировать.
+if ($needsSession && session_status() === PHP_SESSION_NONE) {
     @session_start();
 }
 
 require_once 'config.php';
 require_once 'functions.php';
+require_once __DIR__ . '/includes/publish-pages.php';
+
+// Чистый URL API (api.php?mode=… остаётся основным и обратно совместимым).
+if (strpos((string)$earlyPath, '/api/') === 0) {
+    require __DIR__ . '/api.php';
+    exit;
+}
+
+handleOgMetaAjax();
+handlePublishAjax();
 
 // ============================================
 // ОБРАБОТКА СТАТИЧЕСКИХ ФАЙЛОВ (как в YOURLS)
@@ -20,11 +41,13 @@ if ('/favicon.ico' == $_SERVER['REQUEST_URI'] || '/favicon.ico' == parse_url($_S
     $favicon_path = __DIR__ . '/favicon.svg';
     if (file_exists($favicon_path)) {
         header('Content-Type: image/svg+xml');
+        header('Cache-Control: public, max-age=604800');
         readfile($favicon_path);
         exit;
     }
     // Иначе отдаем пустой GIF (как в YOURLS)
     header('Content-Type: image/gif');
+    header('Cache-Control: public, max-age=86400');
     echo base64_decode("R0lGODlhEAAQAJECAAAAzFZWzP///wAAACH5BAEAAAIALAAAAAAQABAAAAIplI+py+0PUQAgSGoNQFt0LWTVOE6GuX1H6onTVHaW2tEHnJ1YxPc+UwAAOw==");
     exit;
 }
@@ -91,8 +114,13 @@ $request_path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
 // ============================================
 
 // Список PHP файлов, которые должны обрабатываться напрямую
-$php_files = ['admin.php', 'api.php', 'qr.php', 'delay.php'];
+$php_files = ['admin.php', 'api.php', 'qr.php', 'delay.php', 'stats.php', 'og.php'];
 $requested_file = ltrim($request_path, '/');
+
+if (in_array($requested_file, $php_files, true) && is_file(__DIR__ . '/' . $requested_file)) {
+    require __DIR__ . '/' . $requested_file;
+    exit;
+}
 
 // Примечание: для встроенного PHP сервера существующие файлы обрабатываются автоматически
 // Если запрашивается существующий PHP файл, сервер обработает его напрямую
@@ -110,6 +138,7 @@ if (!empty($request) && $request !== 'index.php' && !in_array($request, $php_fil
             'jpg' => 'image/jpeg',
             'jpeg' => 'image/jpeg',
             'gif' => 'image/gif',
+            'webp' => 'image/webp',
             'ico' => 'image/x-icon',
             'css' => 'text/css',
             'js' => 'application/javascript',
@@ -120,9 +149,38 @@ if (!empty($request) && $request !== 'index.php' && !in_array($request, $php_fil
         if (isset($mime_types[$ext])) {
             header('Content-Type: ' . $mime_types[$ext]);
         }
+        header('Cache-Control: public, max-age=604800');
         readfile($file_path);
         exit;
     }
+}
+
+// Прямые оригиналы: /{code}/photo_XXXXXX.png
+$mediaReq = function_exists('parseMediaPhotoRequest') ? parseMediaPhotoRequest($request) : null;
+if ($mediaReq) {
+    serveMediaPhoto($mediaReq['code'], $mediaReq['photo'], $mediaReq['ext']);
+}
+
+$mediaFileReq = function_exists('parseMediaFileRequest') ? parseMediaFileRequest($request) : null;
+if ($mediaFileReq) {
+    serveMediaPhoto($mediaFileReq['code'], $mediaFileReq['file'], $mediaFileReq['ext'], 'file');
+}
+
+// Секретная ссылка правок: /{code}/edit_{token}
+$editReq = function_exists('parseHostedEditRequest') ? parseHostedEditRequest($request) : null;
+if ($editReq) {
+    $editLink = getOriginalUrl($editReq['code'], false);
+    if (
+        !$editLink
+        || ($editLink['kind'] ?? '') !== 'article'
+        || !verifyHostedEditToken($editReq['code'], $editReq['token'])
+    ) {
+        http_response_code(404);
+        echo 'Not found';
+        exit;
+    }
+    grantHostedEditAccess($editReq['code'], $editReq['token']);
+    renderHostedPage($editReq['code'], $editLink, isSocialCrawler(), ['edit' => true, 'secret' => true]);
 }
 
 // ============================================
@@ -150,8 +208,20 @@ if (!empty($request) &&
 
         // Мета-превью: ботам без редиректа, людям — HTML с мгновенным переходом
         // (так OG/Telegram/VK всегда видят мета go-re.ru, а не 301 без тегов)
+        if (function_exists('isHostedLinkKind') && isHostedLinkKind($link_info['kind'] ?? '')) {
+            renderHostedPage($request, $link_info, $isBot);
+        }
+
         if ($isBot) {
             renderShortLinkPreviewPage($request, $original_url, $link_info, false);
+        }
+
+        if (isAppDestinationUrl($original_url)) {
+            if ($delay_seconds > 0) {
+                header('Location: delay.php?code=' . urlencode($request));
+                exit;
+            }
+            renderAppHandoffPage($request, $original_url, $link_info);
         }
 
         if ($delay_seconds > 0) {
@@ -250,15 +320,15 @@ if (
     $custom_alias = trim($_POST['custom_alias'] ?? '');
     $expiry_days = (int)($_POST['expiry_days'] ?? 30);
     
-    if (!empty($original_url) && filter_var($original_url, FILTER_VALIDATE_URL)) {
+    if ($original_url === '') {
+        $create_error = 'Пожалуйста, введите ссылку';
+    } else {
         $result = createShortLink($original_url, $custom_alias, $expiry_days, SHORT_URL_LENGTH, 0);
         if ($result['success']) {
             $created_link = $result;
         } else {
             $create_error = $result['error'];
         }
-    } else {
-        $create_error = 'Пожалуйста, введите корректный URL';
     }
 }
 
@@ -282,15 +352,20 @@ $allowPublicCreate = defined('ALLOW_PUBLIC_CREATE') ? ALLOW_PUBLIC_CREATE : true
     <meta property="og:title" content="<?php echo htmlspecialchars($siteBrand); ?> — сервис коротких ссылок">
     <meta property="og:description" content="Сервис коротких ссылок <?php echo htmlspecialchars($siteBrand); ?>">
     <meta property="og:type" content="website">
-    <meta property="og:url" content="<?php echo SITE_URL; ?>">
-    <meta property="og:image" content="<?php echo SITE_URL; ?>/og-image.jpg">
-    <meta property="og:site_name" content="<?php echo htmlspecialchars($siteBrand); ?>">
+    <meta property="og:url" content="<?php echo htmlspecialchars(PUBLIC_BASE_URL); ?>">
+    <meta property="og:site_name" content="<?php echo htmlspecialchars(PUBLIC_DOMAIN); ?>">
+    <meta property="og:locale" content="ru_RU">
+    <meta property="og:image" content="<?php echo htmlspecialchars(PUBLIC_BASE_URL); ?>/og-image.jpg">
+    <meta property="og:image:secure_url" content="<?php echo htmlspecialchars(PUBLIC_BASE_URL); ?>/og-image.jpg">
+    <meta property="og:image:type" content="image/jpeg">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
     
     <!-- Twitter Card Meta Tags -->
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:title" content="<?php echo htmlspecialchars($siteBrand); ?> — сервис коротких ссылок">
     <meta name="twitter:description" content="Сервис коротких ссылок <?php echo htmlspecialchars($siteBrand); ?>">
-    <meta name="twitter:image" content="<?php echo SITE_URL; ?>/og-image.jpg">
+    <meta name="twitter:image" content="<?php echo htmlspecialchars(PUBLIC_BASE_URL); ?>/og-image.jpg">
     
     <!-- Additional Meta Tags -->
     <meta name="description" content="Сервис коротких ссылок <?php echo htmlspecialchars($siteBrand); ?>">
@@ -298,18 +373,15 @@ $allowPublicCreate = defined('ALLOW_PUBLIC_CREATE') ? ALLOW_PUBLIC_CREATE : true
     <meta name="author" content="Rel0ker">
     
     <script src="https://cdn.tailwindcss.com"></script>
-    <?php if ($allowPublicCreate): ?>
-    <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js"></script>
-    <?php endif; ?>
 </head>
 <body class="bg-gray-900 text-white min-h-screen antialiased">
     
     <div class="container mx-auto px-4 py-12 max-w-5xl">
                 <!-- Header -->
-        <header class="text-center mb-16">
+        <header class="text-center mb-16" id="rlHomeHeader">
             <h1 class="text-5xl font-semibold mb-3 text-white"><?php echo htmlspecialchars($siteBrand); ?></h1>
-            <p class="text-gray-400 text-lg">Сервис коротких ссылок</p>
-            <div class="mt-6">
+            <p class="text-gray-400 text-lg rl-home-tagline">Сервис коротких ссылок</p>
+            <div class="mt-6 rl-home-admin">
                 <a href="admin.php" class="text-blue-400 hover:text-blue-300 text-sm font-medium transition">
                     Войти в админ-панель
                 </a>
@@ -317,16 +389,16 @@ $allowPublicCreate = defined('ALLOW_PUBLIC_CREATE') ? ALLOW_PUBLIC_CREATE : true
         </header>
 
         <!-- Main Content -->
-        <div class="max-w-2xl mx-auto">
+        <div class="max-w-2xl mx-auto" id="rlHomeMain">
             <?php if ($allowPublicCreate): ?>
             <!-- Create Link Form -->
-            <div class="bg-gray-800 border border-gray-700 rounded-2xl p-8 mb-8">
-                <div class="text-center mb-8">
+            <div class="bg-gray-800 border border-gray-700 rounded-2xl p-8 mb-8" id="rlCreateCard">
+                <div class="text-center mb-8" id="rlHomeHeading">
                     <h2 class="text-2xl font-semibold text-white mb-2">
                         Создайте короткую ссылку
                     </h2>
-                    <p class="text-gray-400">Быстро, просто и бесплатно</p>
                 </div>
+                <?php require_once __DIR__ . '/includes/publish-ui.php'; relink_publish_home_tabs(); ?>
                 
                 <?php if ($create_error): ?>
                     <div class="bg-red-50 border border-red-200 text-red-800 p-4 rounded-xl mb-6">
@@ -365,28 +437,36 @@ $allowPublicCreate = defined('ALLOW_PUBLIC_CREATE') ? ALLOW_PUBLIC_CREATE : true
                         <div class="flex gap-3">
                             <button onclick="showQRCode('<?php echo htmlspecialchars($created_link['short_code']); ?>', '<?php echo htmlspecialchars(SITE_URL . '/' . $created_link['short_code']); ?>')" 
                                     class="flex-1 bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white py-2.5 px-4 rounded-lg transition text-sm font-medium">
-                                Показать QR-код
+                                QR-код
+                            </button>
+                            <button type="button" onclick="showOgEditor('<?php echo htmlspecialchars($created_link['short_code'], ENT_QUOTES); ?>')"
+                                    class="flex-1 bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white py-2.5 px-4 rounded-lg transition text-sm font-medium">
+                                Превью
                             </button>
                             <a href="index.php" class="flex-1 bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white py-2.5 px-4 rounded-lg transition text-center text-sm font-medium">
-                                Создать ещё
+                                Ещё
                             </a>
                         </div>
                     </div>
                 <?php endif; ?>
                 
-                <form method="POST" class="space-y-5">
+                <form method="POST" class="space-y-5" id="rlUrlForm">
+                    <input type="hidden" name="create_public_link" value="1">
                     <div>
                         <label for="original_url" class="block text-sm font-medium text-gray-300 mb-2">
                             Длинная ссылка
                         </label>
                         <input 
-                            type="url" 
+                            type="text"
+                            inputmode="url"
+                            autocomplete="url"
                             id="original_url" 
                             name="original_url" 
                             required
-                            placeholder="https://example.com/very-long-url"
+                            placeholder="t.me/durov, apple.com или tg://"
                             class="w-full px-4 py-3 bg-gray-700 border border-gray-600 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-white placeholder-gray-400 transition outline-none"
                         >
+                        <p class="text-xs text-gray-500 mt-1.5">t.me/name откроет Telegram · домен дополнится https:// · tg:// и ftp:// — заглушка приложения</p>
                     </div>
 
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -398,13 +478,13 @@ $allowPublicCreate = defined('ALLOW_PUBLIC_CREATE') ? ALLOW_PUBLIC_CREATE : true
                                 type="text" 
                                 id="custom_alias" 
                                 name="custom_alias" 
-                                placeholder="my-link"
-                                pattern="[a-zA-Z0-9_-]+"
+                                placeholder="tg/me"
+                                pattern="[a-zA-Z0-9][a-zA-Z0-9_./-]*"
                                 minlength="<?php echo MIN_ALIAS_LENGTH; ?>"
                                 maxlength="<?php echo MAX_ALIAS_LENGTH; ?>"
                                 class="w-full px-4 py-3 bg-gray-700 border border-gray-600 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-white placeholder-gray-400 transition outline-none"
                             >
-                            <p class="text-xs text-gray-500 mt-1.5">Опционально, от <?php echo MIN_ALIAS_LENGTH; ?> до <?php echo MAX_ALIAS_LENGTH; ?> символов</p>
+                            <p class="text-xs text-gray-500 mt-1.5">Можно tg/me, tg-me, tg_me · <?php echo MIN_ALIAS_LENGTH; ?>–<?php echo MAX_ALIAS_LENGTH; ?> символов</p>
                         </div>
 
                         <div>
@@ -444,43 +524,10 @@ $allowPublicCreate = defined('ALLOW_PUBLIC_CREATE') ? ALLOW_PUBLIC_CREATE : true
                 </a>
             </div>
             <?php endif; ?>
-            
-            <!-- Features -->
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-12">
-                <div class="text-center p-6">
-                    <div class="w-12 h-12 bg-blue-500/20 rounded-full flex items-center justify-center mx-auto mb-4">
-                        <svg class="w-6 h-6 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path>
-                        </svg>
-                    </div>
-                    <h3 class="text-base font-semibold text-white mb-2">Мгновенно</h3>
-                    <p class="text-gray-400 text-sm">Создавайте короткие ссылки за секунды</p>
-                </div>
-
-                <div class="text-center p-6">
-                    <div class="w-12 h-12 bg-purple-500/20 rounded-full flex items-center justify-center mx-auto mb-4">
-                        <svg class="w-6 h-6 text-purple-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v1m6 11h2m-6 0h-2v4m0-11v3m0 0h.01M12 12h4.01M16 20h4M4 12h4m12 0h.01M5 8h2a1 1 0 001-1V5a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1zm12 0h2a1 1 0 001-1V5a1 1 0 00-1-1h-2a1 1 0 00-1 1v2a1 1 0 001 1zM5 20h2a1 1 0 001-1v-2a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1z"></path>
-                        </svg>
-                    </div>
-                    <h3 class="text-base font-semibold text-white mb-2">QR-коды</h3>
-                    <p class="text-gray-400 text-sm">Генерация QR-кодов для каждой ссылки</p>
-                </div>
-
-                <div class="text-center p-6">
-                    <div class="w-12 h-12 bg-green-500/20 rounded-full flex items-center justify-center mx-auto mb-4">
-                        <svg class="w-6 h-6 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"></path>
-                        </svg>
-                    </div>
-                    <h3 class="text-base font-semibold text-white mb-2">Безопасно</h3>
-                    <p class="text-gray-400 text-sm">Защита от злоупотреблений</p>
-                </div>
-            </div>
         </div>
 
         <!-- Footer -->
-        <footer class="text-center mt-16 pt-8 border-t border-gray-800">
+        <footer class="text-center mt-16 pt-8 pb-4 border-t border-gray-800" id="rlHomeFooter">
             <p class="text-gray-400 text-sm mb-3">
                 Сервис создал <span class="text-white font-medium">Rel0ker</span>
             </p>
@@ -495,50 +542,43 @@ $allowPublicCreate = defined('ALLOW_PUBLIC_CREATE') ? ALLOW_PUBLIC_CREATE : true
                     </svg>
                     GitHub
                 </a>
+            <div class="mt-4">
+                <a
+                    href="<?php echo htmlspecialchars(rtrim(PUBLIC_BASE_URL, '/') . '/aeza'); ?>"
+                    class="rl-aeza"
+                >
+                    <img src="aeza.svg" alt="" width="14" height="14">
+                    работает на серверах aeza
+                </a>
+            </div>
             <p class="text-gray-600 text-xs mt-4">&copy; 2026 <?php echo htmlspecialchars($siteBrand); ?></p>
         </footer>
+        <style>
+            .rl-aeza {
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+                padding: 3px 8px 3px 3px;
+                border-radius: 999px;
+                border: 1px solid rgba(255,255,255,.08);
+                background: rgba(255,255,255,.04);
+                color: #6b7280;
+                font-size: 10px;
+                line-height: 1;
+                text-decoration: none;
+                letter-spacing: .01em;
+            }
+            .rl-aeza img { width: 14px; height: 14px; border-radius: 3px; display: block; }
+            .rl-aeza:hover { color: #d1d5db; border-color: rgba(255,255,255,.16); }
+        </style>
     </div>
 
-    <!-- QR Modal -->
-    <div id="qrModal" class="fixed inset-0 bg-black/70 hidden z-50 flex items-center justify-center p-4" onclick="if(event.target === this) closeQR()">
-        <div class="bg-gray-800 border border-gray-700 rounded-2xl p-8 max-w-md w-full relative">
-            <button onclick="closeQR()" class="absolute top-4 right-4 text-gray-400 hover:text-white transition">
-                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
-                </svg>
-            </button>
-            
-            <div class="text-center">
-                <h3 class="text-xl font-semibold text-white mb-4">QR-код</h3>
-                <div class="mb-6">
-                    <p class="text-xs text-gray-400 mb-2">Короткая ссылка:</p>
-                    <div class="flex items-center justify-center gap-2">
-                        <p id="qrShortLink" class="text-blue-400 font-mono text-sm break-all"></p>
-                        <button onclick="copyQRLink()" class="flex-shrink-0 text-gray-400 hover:text-white transition" title="Копировать">
-                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path>
-                            </svg>
-                        </button>
-                    </div>
-                </div>
-                <div class="mb-6 bg-white p-6 rounded-xl inline-block">
-                    <img id="qrImage" src="" alt="QR-код" class="mx-auto">
-                </div>
-                <div class="flex gap-3">
-                    <button onclick="downloadQR()" class="flex-1 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2.5 rounded-xl transition font-medium text-sm">
-                        Скачать
-                    </button>
-                    <button onclick="closeQR()" class="flex-1 bg-gray-700 hover:bg-gray-600 text-white px-4 py-2.5 rounded-xl transition font-medium text-sm">
-                        Закрыть
-                    </button>
-                </div>
-            </div>
-        </div>
-    </div>
+    <?php if ($allowPublicCreate): ?>
+    <?php require_once __DIR__ . '/includes/qr-editor.php'; ?>
+    <?php require_once __DIR__ . '/includes/og-editor.php'; ?>
+    <?php endif; ?>
 
     <script>
-        let currentQRUrl = '';
-        
         function copyCreatedLink() {
             const link = document.getElementById('createdLink').textContent;
             navigator.clipboard.writeText(link).then(() => {
@@ -546,162 +586,6 @@ $allowPublicCreate = defined('ALLOW_PUBLIC_CREATE') ? ALLOW_PUBLIC_CREATE : true
             }).catch(err => {
                 console.error('Ошибка копирования:', err);
             });
-        }
-        
-        function generateRoundedQRCode(url, size = 400) {
-            return new Promise((resolve, reject) => {
-                // Создаем временный canvas для генерации QR-кода
-                const tempCanvas = document.createElement('canvas');
-                
-                // Генерируем QR-код с максимальной коррекцией ошибок
-                QRCode.toCanvas(tempCanvas, url, {
-                    errorCorrectionLevel: 'H',
-                    margin: 2,
-                    width: size,
-                    color: {
-                        dark: '#000000',
-                        light: '#FFFFFF'
-                    }
-                }, (error) => {
-                    if (error) {
-                        reject(error);
-                        return;
-                    }
-                    
-                    // Получаем данные QR-кода
-                    const tempCtx = tempCanvas.getContext('2d');
-                    const imageData = tempCtx.getImageData(0, 0, tempCanvas.width, tempCanvas.height);
-                    const data = imageData.data;
-                    const width = tempCanvas.width;
-                    const height = tempCanvas.height;
-                    
-                    // Создаем новый canvas для рендеринга с закругленными углами
-                    const roundedCanvas = document.createElement('canvas');
-                    roundedCanvas.width = width;
-                    roundedCanvas.height = height;
-                    const roundedCtx = roundedCanvas.getContext('2d');
-                    
-                    // Включаем сглаживание для лучшего качества
-                    roundedCtx.imageSmoothingEnabled = true;
-                    roundedCtx.imageSmoothingQuality = 'high';
-                    
-                    // Заливаем белым фоном
-                    roundedCtx.fillStyle = '#FFFFFF';
-                    roundedCtx.fillRect(0, 0, width, height);
-                    
-                    // Определяем размер модуля (QR-код обычно имеет 25-177 модулей)
-                    // Вычисляем размер модуля на основе ширины
-                    const qrSize = 25 + (size > 300 ? 10 : 0); // Примерная оценка
-                    const moduleSize = Math.floor(width / qrSize);
-                    const radius = Math.max(2, moduleSize * 0.35); // Радиус закругления (35% от размера модуля)
-                    
-                    // Функция для рисования закругленного прямоугольника
-                    function drawRoundedRect(x, y, w, h, r) {
-                        roundedCtx.beginPath();
-                        roundedCtx.moveTo(x + r, y);
-                        roundedCtx.lineTo(x + w - r, y);
-                        roundedCtx.quadraticCurveTo(x + w, y, x + w, y + r);
-                        roundedCtx.lineTo(x + w, y + h - r);
-                        roundedCtx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-                        roundedCtx.lineTo(x + r, y + h);
-                        roundedCtx.quadraticCurveTo(x, y + h, x, y + h - r);
-                        roundedCtx.lineTo(x, y + r);
-                        roundedCtx.quadraticCurveTo(x, y, x + r, y);
-                        roundedCtx.closePath();
-                        roundedCtx.fill();
-                    }
-                    
-                    // Рисуем модули с закругленными углами
-                    roundedCtx.fillStyle = '#000000';
-                    for (let y = 0; y < height; y += moduleSize) {
-                        for (let x = 0; x < width; x += moduleSize) {
-                            // Проверяем центральную точку модуля
-                            const centerX = Math.min(x + Math.floor(moduleSize / 2), width - 1);
-                            const centerY = Math.min(y + Math.floor(moduleSize / 2), height - 1);
-                            const pixelIndex = (centerY * width + centerX) * 4;
-                            const r = data[pixelIndex];
-                            
-                            // Если пиксель черный, рисуем закругленный квадрат
-                            if (r < 128) {
-                                const actualSize = Math.min(moduleSize, width - x, height - y);
-                                drawRoundedRect(x, y, actualSize, actualSize, radius);
-                            }
-                        }
-                    }
-                    
-                    resolve(roundedCanvas.toDataURL('image/png'));
-                });
-            });
-        }
-        
-        function showQRCode(shortCode, fullUrl) {
-            currentQRUrl = fullUrl;
-            document.getElementById('qrShortLink').textContent = shortCode;
-            
-            // Показываем загрузку
-            const qrImage = document.getElementById('qrImage');
-            qrImage.style.opacity = '0.5';
-            
-            // Генерируем QR-код с закругленными углами
-            generateRoundedQRCode(fullUrl, 400).then(dataUrl => {
-                qrImage.src = dataUrl;
-                qrImage.style.opacity = '1';
-                document.getElementById('qrModal').classList.remove('hidden');
-            }).catch(error => {
-                console.error('Ошибка генерации QR:', error);
-                qrImage.src = buildLocalQrUrl(fullUrl, 280, 'svg', 8);
-                qrImage.style.opacity = '1';
-                document.getElementById('qrModal').classList.remove('hidden');
-            });
-        }
-
-        function buildLocalQrUrl(data, size = 280, format = 'svg', margin = 8) {
-            const params = new URLSearchParams({
-                mode: 'qr',
-                format: format,
-                size: size + 'x' + size,
-                margin: String(margin),
-                ecc: 'M',
-                color: '17-17-17',
-                bgcolor: '255-255-255',
-                data: data
-            });
-            return 'api.php?' + params.toString();
-        }
-        
-        function copyQRLink() {
-            if (currentQRUrl) {
-                navigator.clipboard.writeText(currentQRUrl).then(() => {
-                    showNotification('Ссылка скопирована!', 'success');
-                });
-            }
-        }
-        
-        function closeQR() {
-            document.getElementById('qrModal').classList.add('hidden');
-        }
-        
-        function downloadQR() {
-            if (currentQRUrl) {
-                // Генерируем QR-код с закругленными углами в высоком разрешении для печати
-                generateRoundedQRCode(currentQRUrl, 1000).then(dataUrl => {
-                    const link = document.createElement('a');
-                    link.href = dataUrl;
-                    link.download = 'qr-code.png';
-                    document.body.appendChild(link);
-                    link.click();
-                    document.body.removeChild(link);
-                }).catch(error => {
-                    console.error('Ошибка генерации QR:', error);
-                    const qrUrl = buildLocalQrUrl(currentQRUrl, 1000, 'png', 4);
-                    const link = document.createElement('a');
-                    link.href = qrUrl;
-                    link.download = 'qr-code.png';
-                    document.body.appendChild(link);
-                    link.click();
-                    document.body.removeChild(link);
-                });
-            }
         }
         
         function showNotification(message, type) {

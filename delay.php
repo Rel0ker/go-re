@@ -24,18 +24,29 @@ if (!$link_info) {
 $original_url = $link_info['url'];
 $delay_seconds = $link_info['delay'];
 $short_public_url = getPublicShortUrl($short_code);
-$meta = resolveShortLinkMeta($short_code, $original_url, $link_info);
+$open_url = appOpenUrl($original_url);
+$isAppTarget = isAppDestinationUrl($original_url);
+$telegramFallback = telegramHttpsFallbackUrl($original_url);
+if ($telegramFallback === '') {
+    $telegramFallback = telegramHttpsFallbackUrl($open_url);
+}
+$meta = resolveShortLinkMeta($short_code, $original_url, $link_info, false, !$isAppTarget);
 
 // Ботам — полноценное превью
 if (isSocialCrawler()) {
     renderShortLinkPreviewPage($short_code, $original_url, $link_info);
 }
 
-// Если задержки нет, перенаправляем сразу
 if ($delay_seconds <= 0) {
-    header('Location: ' . $original_url);
+    if ($isAppTarget) {
+        renderAppHandoffPage($short_code, $original_url, $link_info);
+    }
+    header('Location: ' . $open_url);
     exit;
 }
+
+$appLabel = $isAppTarget ? destinationAppLabel($open_url) : '';
+$targetJs = json_encode($open_url, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP);
 ?>
 <!DOCTYPE html>
 <html lang="ru">
@@ -104,24 +115,36 @@ if ($delay_seconds <= 0) {
 
             <!-- Message -->
             <div class="mb-6">
-                <h2 class="text-xl font-semibold text-white mb-2"><?php echo htmlspecialchars($meta['title']); ?></h2>
-                <p class="text-gray-400 text-sm mb-3">
-                    <?php echo htmlspecialchars($meta['description']); ?>
-                </p>
+                <?php if ($isAppTarget): ?>
+                    <h2 class="text-xl font-semibold text-white mb-2">Переходим в другое приложение</h2>
+                    <p class="text-gray-400 text-sm mb-3">
+                        Откроется <?php echo htmlspecialchars($appLabel); ?>
+                    </p>
+                <?php else: ?>
+                    <h2 class="text-xl font-semibold text-white mb-2"><?php echo htmlspecialchars($meta['title']); ?></h2>
+                    <p class="text-gray-400 text-sm mb-3">
+                        <?php echo htmlspecialchars($meta['description']); ?>
+                    </p>
+                <?php endif; ?>
                 <p class="text-gray-500 text-xs">
                     Перенаправление через <span id="countdown-text" class="font-medium text-white"><?php echo $delay_seconds; ?></span> секунд
                 </p>
             </div>
 
-            <!-- Skip Button -->
             <div class="mb-6">
                 <a 
-                    href="<?php echo htmlspecialchars($original_url); ?>" 
-                    target="_blank"
+                    href="<?php echo htmlspecialchars($open_url); ?>" 
+                    <?php echo $isAppTarget ? '' : 'target="_blank"'; ?>
                     class="inline-block w-full bg-blue-600 hover:bg-blue-700 text-white font-medium px-6 py-3 rounded-xl transition text-center"
                 >
-                    Перейти сейчас
+                    <?php echo $isAppTarget ? 'Открыть приложение' : 'Перейти сейчас'; ?>
                 </a>
+                <?php if ($telegramFallback !== ''): ?>
+                    <a href="<?php echo htmlspecialchars($telegramFallback); ?>" class="mt-3 inline-flex w-full flex-col items-center justify-center border border-gray-600 hover:border-gray-400 text-gray-300 hover:text-white px-6 py-3 rounded-xl transition text-sm leading-snug">
+                        <span>Не получилось открыть приложение?</span>
+                        <span class="text-blue-400 font-medium mt-0.5">Перейди по оригинальной ссылке</span>
+                    </a>
+                <?php endif; ?>
             </div>
         </div>
 
@@ -161,7 +184,7 @@ if ($delay_seconds <= 0) {
             countdownText.textContent = timeLeft;
             
             if (timeLeft <= 0) {
-                window.location.href = '<?php echo htmlspecialchars($original_url); ?>';
+                window.location.href = <?php echo $targetJs; ?>;
                 return;
             }
             

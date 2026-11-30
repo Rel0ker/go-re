@@ -9,6 +9,11 @@
 require_once __DIR__ . '/error_handler.php';
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/functions.php';
+require_once __DIR__ . '/includes/publish.php';
+
+// Истекшие API-файлы удаляются физически при любом API-запросе.
+// Для гарантированной ежедневной очистки на пустом сайте есть CLI-скрипт.
+cleanupExpiredApiMedia();
 
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
@@ -43,6 +48,17 @@ switch ($mode) {
         handleShortMode($params);
         break;
 
+    case 'media':
+    case 'upload':
+        handleMediaMode($params);
+        break;
+
+    case 'post':
+    case 'article':
+    case 'publish':
+        handlePostMode($params);
+        break;
+
     case 'help':
     case 'docs':
     case '':
@@ -59,16 +75,18 @@ switch ($mode) {
                         'size' => 'ШиринаxВысота, например 280x280 (по умолчанию 280x280)',
                         'margin' => 'Quiet zone в модулях, 0–100 (по умолчанию 8)',
                         'ecc' => 'L|M|Q|H (по умолчанию M)',
-                        'color' => 'Цвет модулей R-G-B, например 17-17-17',
-                        'bgcolor' => 'Цвет фона R-G-B, например 255-255-255',
+                        'color' => 'Цвет модулей R-G-B или #hex, например 17-17-17',
+                        'bgcolor' => 'Цвет фона R-G-B или #hex, например 255-255-255',
+                        'charset_source' => 'UTF-8|ISO-8859-1 (по умолчанию UTF-8)',
+                        'charset_target' => 'UTF-8|ISO-8859-1 (по умолчанию UTF-8)',
                     ],
                 ],
                 'short' => [
                     'method' => 'GET|POST',
                     'url' => SITE_URL . '/api.php?mode=short&url=https%3A%2F%2Fexample.com',
                     'params' => [
-                        'url' => 'Обязательно. Оригинальный URL (также: data, link, original_url)',
-                        'alias' => 'Пользовательский алиас (также: custom_alias)',
+                        'url' => 'Обязательно. https://…, apple.com или tg:// / ftp://',
+                        'alias' => 'Пользовательский алиас: буквы, цифры, -, _, / (например tg/me)',
                         'expiry_days' => 'Срок жизни в днях, 0 = без срока (по умолчанию 30)',
                         'alias_length' => 'Длина случайного кода, 3–20 (по умолчанию ' . SHORT_URL_LENGTH . ')',
                         'delay_seconds' => 'Задержка перед редиректом, 0–300 (по умолчанию 0)',
@@ -82,6 +100,27 @@ switch ($mode) {
                         'qr_bgcolor' => 'Фон QR R-G-B',
                     ],
                 ],
+                'media' => [
+                    'method' => 'POST multipart/form-data',
+                    'url' => SITE_URL . '/api.php?mode=media',
+                    'params' => [
+                        'files[]' => 'Обязательно. До 20 файлов: jpeg, png, gif, webp, mp4, webm или mov; каждый до 100 МБ',
+                        'alias' => 'Необязательно. Публичный код набора файлов',
+                        'lifetime' => 'Не настраивается: каждый API-файл удаляется через 7 дней',
+                    ],
+                ],
+                'post' => [
+                    'method' => 'POST multipart/form-data',
+                    'url' => SITE_URL . '/api.php?mode=post',
+                    'params' => [
+                        'title' => 'Обязательно. Заголовок до 140 символов',
+                        'content' => 'Markdown-текст до 80 000 символов; можно пустым при files[]',
+                        'author' => 'Необязательно. Автор до 80 символов',
+                        'alias' => 'Необязательно. Публичный код поста',
+                        'files[]' => 'Необязательно. Картинки jpeg, png, gif или webp до 18 МБ',
+                        'lifetime' => 'Стандартный срок постов: ' . MEDIA_TTL_DAYS . ' дней',
+                    ],
+                ],
             ],
         ]);
         break;
@@ -89,7 +128,7 @@ switch ($mode) {
     default:
         apiJsonResponse([
             'success' => false,
-            'error' => 'Неизвестный mode. Доступно: qr, short, help',
+            'error' => 'Неизвестный mode. Доступно: qr, short, media, post, help',
         ], 400);
 }
 
@@ -141,6 +180,16 @@ function handleQrMode(array $params) {
         apiJsonResponse(['success' => false, 'error' => $bgcolor['error']], 400);
     }
 
+    $charsetSource = strtoupper(trim((string)($params['charset_source'] ?? $params['charset-source'] ?? 'UTF-8')));
+    $charsetTarget = strtoupper(trim((string)($params['charset_target'] ?? $params['charset-target'] ?? 'UTF-8')));
+    $allowedCharsets = ['UTF-8', 'ISO-8859-1'];
+    if (!in_array($charsetSource, $allowedCharsets, true)) {
+        apiJsonResponse(['success' => false, 'error' => 'charset_source должен быть UTF-8 или ISO-8859-1'], 400);
+    }
+    if (!in_array($charsetTarget, $allowedCharsets, true)) {
+        apiJsonResponse(['success' => false, 'error' => 'charset_target должен быть UTF-8 или ISO-8859-1'], 400);
+    }
+
     $upstream = 'https://api.qrserver.com/v1/create-qr-code/?' . http_build_query([
         'data' => $data,
         'size' => $width . 'x' . $height,
@@ -149,6 +198,8 @@ function handleQrMode(array $params) {
         'format' => $format,
         'color' => $color['value'],
         'bgcolor' => $bgcolor['value'],
+        'charset-source' => $charsetSource,
+        'charset-target' => $charsetTarget,
     ]);
 
     $binary = fetchRemoteBinary($upstream);
@@ -188,13 +239,11 @@ function handleShortMode(array $params) {
         apiJsonResponse(['success' => false, 'error' => 'Параметр url обязателен'], 400);
     }
 
-    if (!preg_match('#^https?://#i', $originalUrl)) {
-        $originalUrl = 'https://' . $originalUrl;
+    $normalized = normalizeDestinationUrl($originalUrl);
+    if (empty($normalized['ok'])) {
+        apiJsonResponse(['success' => false, 'error' => $normalized['error'] ?? 'Некорректный URL'], 400);
     }
-
-    if (!filter_var($originalUrl, FILTER_VALIDATE_URL)) {
-        apiJsonResponse(['success' => false, 'error' => 'Некорректный URL'], 400);
-    }
+    $originalUrl = $normalized['url'];
 
     $customAlias = trim((string)($params['alias'] ?? $params['custom_alias'] ?? ''));
 
@@ -271,11 +320,50 @@ function handleShortMode(array $params) {
             'ecc' => $params['qr_ecc'] ?? 'M',
             'color' => $params['qr_color'] ?? '17-17-17',
             'bgcolor' => $params['qr_bgcolor'] ?? '255-255-255',
+            'charset_source' => $params['qr_charset_source'] ?? 'UTF-8',
+            'charset_target' => $params['qr_charset_target'] ?? 'UTF-8',
         ];
         $payload['qr_url'] = buildQrApiUrl($shortUrl, $qrOptions);
     }
 
     apiJsonResponse($payload, 201);
+}
+
+/**
+ * Открытая временная загрузка. Срок жизни намеренно не принимается из запроса.
+ */
+function handleMediaMode(array $params) {
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+        apiJsonResponse(['success' => false, 'error' => 'Для mode=media используй POST multipart/form-data'], 405);
+    }
+    try {
+        $result = createApiMediaPublish($_FILES['files'] ?? $_FILES['file'] ?? [], (string)($params['alias'] ?? ''));
+        apiJsonResponse($result, 201);
+    } catch (Exception $e) {
+        apiJsonResponse(['success' => false, 'error' => $e->getMessage()], 400);
+    }
+}
+
+/**
+ * Открытая публикация статьи. Срок совпадает с публикациями из интерфейса.
+ */
+function handlePostMode(array $params) {
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+        apiJsonResponse(['success' => false, 'error' => 'Для mode=post используй POST multipart/form-data'], 405);
+    }
+    try {
+        $result = createHostedPublish([
+            'mode' => 'article',
+            'title' => $params['title'] ?? '',
+            'author' => $params['author'] ?? '',
+            'content' => $params['content'] ?? $params['markdown'] ?? '',
+            'alias' => $params['alias'] ?? $params['custom_alias'] ?? '',
+            'files' => $_FILES['files'] ?? $_FILES['file'] ?? [],
+        ]);
+        apiJsonResponse($result, 201);
+    } catch (Exception $e) {
+        apiJsonResponse(['success' => false, 'error' => $e->getMessage()], 400);
+    }
 }
 
 /**

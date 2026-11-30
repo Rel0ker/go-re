@@ -1,0 +1,11 @@
+{
+  "name": "go-re-cdn",
+  "main": "src/worker.js",
+  "compatibility_date": "2025-11-08",
+  "routes": [
+    {
+      "pattern": "cdn.go-re.ru",
+      "custom_domain": true
+    }
+  ]
+}
